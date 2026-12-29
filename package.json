@@ -5,6 +5,7 @@
   "main": "app.js",
   "scripts": {
     "start": "node app.js",
+    "test": "npm run test:courses && node tests/checklistEdits.js && node tests/mobileContracts.js",
     "test:courses": "node tests/courseSchedule.js && node tests/courseCalendar.js"
   },
   "dependencies": {

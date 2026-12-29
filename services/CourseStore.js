@@ -1,4 +1,6 @@
-const { promisify } = require('util');
+const { createHash } = require('crypto');
+const agendaColor = require('./agendaColor');
+const SQLiteStore = require('./SQLiteStore');
 
 class ScheduleError extends Error {
     constructor(message, status = 400, code = 'INVALID_SCHEDULE') {
@@ -59,8 +61,59 @@ function overlaps(a, b, semester) {
     if (!semester) return true;
     const constrained = a.teaching_weeks ?? b.teaching_weeks;
     if (!constrained) return semester.reading_weeks.length < semester.week_count;
-    return constrained.some(week => !semester.reading_weeks.includes(week) &&
+    return constrained.some(week => week <= semester.week_count && !semester.reading_weeks.includes(week) &&
         (!b.teaching_weeks || b.teaching_weeks.includes(week)));
+}
+
+function validateCourseRevision(input, existing) {
+    // Clients predating course revisions may still omit this field.
+    if (existing && input.course_revision !== undefined && input.course_revision !== existing.course_revision) {
+        throw new ScheduleError('请刷新课表后重试', 409, 'COURSE_CHANGED');
+    }
+}
+
+// Confirm exactly the operation and records shown in the preview. A second
+// writer can change courses without changing the semester revision.
+function confirm(input, code, message, preview) {
+    const id = createHash('sha256').update(JSON.stringify([code, preview])).digest('hex');
+    const approved = code === 'TRIM_WEEKS' ? input.confirm_trim : input.allow_conflict;
+    if (approved === true && input.confirmation_id === id) return;
+    const warning = new ScheduleError(message, 409, code);
+    warning.confirmation_id = id;
+    throw warning;
+}
+
+function conflictMessage(courses) {
+    const names = courses.map(c => `${c.course_name}（${c.start_time}–${c.end_time}）`);
+    return `相同授课周内与以下课程时间重叠：\n${names.join('\n')}`;
+}
+
+function restoredConflicts(courses, semester, next) {
+    if (!semester) return [];
+    const added = semester.reading_weeks.filter(w => w <= next.week_count && !next.reading_weeks.includes(w));
+    if (next.week_count > semester.week_count) {
+        // Only every-week courses can reach newly added weeks.
+        const first = semester.week_count + 1;
+        const reading = new Set(next.reading_weeks);
+        for (let w = first; w <= next.week_count; w++) {
+            if (!reading.has(w)) { added.push(w); break; }
+        }
+    }
+    if (!added.length) return [];
+    const conflicts = new Set();
+    // snapshot() orders rows by weekday and start time.
+    const meets = (c, w) => !c.teaching_weeks || c.teaching_weeks.includes(w);
+    for (const [i, a] of courses.entries()) {
+        if (!a.is_active) continue;
+        for (let j = i + 1; j < courses.length; j++) {
+            const b = courses[j];
+            if (b.day !== a.day || b.start_time >= a.end_time) break;
+            if (!b.is_active || !added.some(w => meets(a, w) && meets(b, w))) continue;
+            conflicts.add(a);
+            conflicts.add(b);
+        }
+    }
+    return [...conflicts];
 }
 
 function normalizeCourse(input, existing, semester) {
@@ -69,6 +122,7 @@ function normalizeCourse(input, existing, semester) {
         throw new ScheduleError('所选学期不存在，请刷新课表', 409, 'SEMESTER_CHANGED');
     }
     const text = value => typeof value === 'string' ? value.trim() : '';
+    validateCourseRevision(input, existing);
     const course_code = text(input.course_code);
     const course_name = text(input.course_name);
     if (!course_code || !course_name) throw new ScheduleError('请填写课程代码和名称');
@@ -85,13 +139,20 @@ function normalizeCourse(input, existing, semester) {
     const is_active = Number(active);
     // A pre-semester client omits teaching_weeks. Only explicit null means "every week".
     const weeks = input.teaching_weeks === undefined ? existing?.teaching_weeks : input.teaching_weeks;
+    const teaching_weeks = normalizeWeeks(weeks, semester, is_active);
+    const unchanged = existing?.is_active && JSON.stringify(existing.teaching_weeks) === JSON.stringify(teaching_weeks);
+    if (semester && is_active && !unchanged && (teaching_weeks
+        ? teaching_weeks.every(n => semester.reading_weeks.includes(n))
+        : semester.reading_weeks.length === semester.week_count)) {
+        throw new ScheduleError('请至少选择一个授课周次');
+    }
     return {
         course_code, course_name, day, start_time, end_time, is_active,
         venue: text(input.venue),
         instructor_name: text(input.instructor_name ?? existing?.instructor_name),
-        course_color: text(input.course_color) || '#409eff',
+        course_color: agendaColor(input.course_color ?? existing?.course_color),
         semester_id: semester?.id ?? null,
-        teaching_weeks: normalizeWeeks(weeks, semester, is_active)
+        teaching_weeks
     };
 }
 
@@ -101,41 +162,7 @@ function courseID(value) {
     return id;
 }
 
-class CourseStore {
-    constructor(db) {
-        this.db = db;
-        this.get = promisify(db.get.bind(db));
-        this.all = promisify(db.all.bind(db));
-        this.queue = Promise.resolve();
-    }
-
-    run(sql, params = []) {
-        return new Promise((resolve, reject) => {
-            this.db.run(sql, params, function (err) {
-                if (err) reject(err);
-                else resolve({ id: this.lastID, changes: this.changes });
-            });
-        });
-    }
-
-    // Course routes own this connection. Keep awaited statements from different requests
-    // out of one another's transactions. BEGIN IMMEDIATE also guards against other processes.
-    transaction(write, action) {
-        const work = this.queue.then(async () => {
-            await this.run(write ? 'BEGIN IMMEDIATE' : 'BEGIN');
-            try {
-                const result = await action();
-                await this.run('COMMIT');
-                return result;
-            } catch (err) {
-                await this.run('ROLLBACK');
-                throw err;
-            }
-        });
-        this.queue = work.catch(() => {});
-        return work;
-    }
-
+class CourseStore extends SQLiteStore {
     migrate() {
         return this.transaction(true, async () => {
             await this.run(`CREATE TABLE IF NOT EXISTS semesters (
@@ -148,6 +175,9 @@ class CourseStore {
                 await this.run("ALTER TABLE semesters ADD COLUMN reading_weeks TEXT NOT NULL DEFAULT '[]'");
             }
             const columns = await this.all('PRAGMA table_info(courses)');
+            if (!columns.some(c => c.name === 'course_revision')) {
+                await this.run('ALTER TABLE courses ADD COLUMN course_revision INTEGER NOT NULL DEFAULT 1');
+            }
             if (!columns.some(c => c.name === 'semester_id')) {
                 await this.run('ALTER TABLE courses ADD COLUMN semester_id INTEGER REFERENCES semesters(id)');
             }
@@ -167,7 +197,7 @@ class CourseStore {
     async snapshot() {
         const semester = await this.semester();
         const rows = await this.all('SELECT * FROM courses WHERE semester_id IS NULL OR semester_id = 1 ORDER BY day, start_time, id');
-        const courses = rows.map(c => ({ ...c, teaching_weeks: JSON.parse(c.teaching_weeks) }));
+        const courses = rows.map(c => ({ ...c, course_color: agendaColor(c.course_color), teaching_weeks: JSON.parse(c.teaching_weeks) }));
         return { semester, courses };
     }
 
@@ -184,14 +214,23 @@ class CourseStore {
         }
         const readingWeeks = [...new Set(reading)].sort((a, b) => a - b);
         const affected = courses.filter(c => c.teaching_weeks?.some(n => n > limit));
-        if ((removedReading.length || affected.length) && input.confirm_trim !== true) {
+        const nextTerm = { ...next, week_count: limit, reading_weeks: readingWeeks };
+        const conflicts = restoredConflicts(courses, semester, nextTerm);
+        const messages = [];
+        const trim = removedReading.length || affected.length;
+        if (trim) {
             const details = affected.map(c => {
                 const removed = c.teaching_weeks.filter(n => n > limit);
                 const disabled = removed.length === c.teaching_weeks.length ? '（将停用）' : '';
                 return `${c.course_name}：第 ${removed.join('、')} 周${disabled}`;
             });
             if (removedReading.length) details.unshift(`Reading Week：第 ${removedReading.join('、')} 周`);
-            throw new ScheduleError(`缩短学期将移除以下周次：\n${details.join('\n')}`, 409, 'TRIM_WEEKS');
+            messages.push(`缩短学期将移除以下周次：\n${details.join('\n')}`);
+        }
+        if (conflicts.length) messages.push(conflictMessage(conflicts));
+        if (messages.length) {
+            confirm(input, trim ? 'TRIM_WEEKS' : 'COURSE_CONFLICT', messages.join('\n'),
+                [semester?.revision, nextTerm, affected, conflicts]);
         }
         await this.run(`INSERT INTO semesters (id, name, start_date, end_date, reading_weeks) VALUES (1, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET name = excluded.name, start_date = excluded.start_date,
@@ -200,7 +239,7 @@ class CourseStore {
         await this.run('UPDATE courses SET semester_id = 1 WHERE semester_id IS NULL');
         for (const course of affected) {
             const kept = course.teaching_weeks.filter(n => n <= limit);
-            await this.run('UPDATE courses SET teaching_weeks = ?, is_active = ? WHERE id = ?',
+            await this.run('UPDATE courses SET teaching_weeks = ?, is_active = ?, course_revision = course_revision + 1 WHERE id = ?',
                 [JSON.stringify(kept), kept.length ? course.is_active : 0, course.id]);
         }
         return this.snapshot();
@@ -213,16 +252,16 @@ class CourseStore {
         if (id && !existing) throw new ScheduleError('课程不存在，请刷新课表', 404);
         const course = normalizeCourse(input, existing, semester);
         const conflicts = courses.filter(other => other.id !== id && overlaps(course, other, semester));
-        if (conflicts.length && input.allow_conflict !== true) {
-            const names = conflicts.map(c => `${c.course_name}（${c.start_time}–${c.end_time}）`);
-            throw new ScheduleError(`相同授课周内与以下课程时间重叠：\n${names.join('\n')}`, 409, 'COURSE_CONFLICT');
+        if (conflicts.length) {
+            confirm(input, 'COURSE_CONFLICT', conflictMessage(conflicts),
+                [semester?.revision, id, existing?.course_revision, course, conflicts]);
         }
         const data = { ...course, teaching_weeks: course.teaching_weeks === null ? null : JSON.stringify(course.teaching_weeks) };
         const columns = Object.keys(data); // All keys come from normalizeCourse, never the request.
         const values = Object.values(data);
         let savedID = id;
         if (id) {
-            await this.run(`UPDATE courses SET ${columns.map(key => key + ' = ?').join(', ')} WHERE id = ?`, [...values, id]);
+            await this.run(`UPDATE courses SET course_revision = course_revision + 1, ${columns.map(key => key + ' = ?').join(', ')} WHERE id = ?`, [...values, id]);
         } else {
             const saved = await this.run(`INSERT INTO courses (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`, values);
             savedID = saved.id;
@@ -231,7 +270,10 @@ class CourseStore {
     }
 
     async deleteCourse(input) {
-        const { changes } = await this.run('DELETE FROM courses WHERE id = ?', [courseID(input.id)]);
+        const id = courseID(input.id);
+        validateRevision(input, await this.semester());
+        validateCourseRevision(input, await this.get('SELECT course_revision FROM courses WHERE id = ?', [id]));
+        const { changes } = await this.run('DELETE FROM courses WHERE id = ?', [id]);
         if (!changes) throw new ScheduleError('课程不存在，请刷新课表', 404);
         return { message: '课程已删除', ...await this.snapshot() };
     }

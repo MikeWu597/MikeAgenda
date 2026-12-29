@@ -18,11 +18,15 @@ module.exports = function courseRoutes(manager) {
                     return res.status(401).json({ success: false, message: '会话无效' });
                 }
                 const store = manager.courses;
-                const result = await store.transaction(req.method === 'POST', () => action(store, input));
+                const result = await store.transaction(req.method === 'POST', async () => {
+                    const snapshot = await action(store, input);
+                    if (snapshot.courses) snapshot.teaching_enabled = (await manager.getTeachingStatus()) === '1';
+                    return snapshot;
+                });
                 res.json({ success: true, ...result });
             } catch (err) {
                 if (err instanceof ScheduleError) {
-                    return res.status(err.status).json({ success: false, code: err.code, message: err.message });
+                    return res.status(err.status).json({ success: false, code: err.code, message: err.message, confirmation_id: err.confirmation_id });
                 }
                 console.error('Course request failed:', err.message);
                 res.status(500).json({ success: false, message: '课表操作失败，请稍后重试' });

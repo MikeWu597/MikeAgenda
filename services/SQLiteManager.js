@@ -1,22 +1,16 @@
 const sqlite3 = require('sqlite3').verbose();
 const path = require('path');
 const { CourseStore } = require('./CourseStore');
+const SQLiteStore = require('./SQLiteStore');
+const agendaColor = require('./agendaColor');
+
+// Existing records were written in server-local time without an offset. Resolve those
+// on the server; all newly recorded instants are explicitly UTC.
+const projectInstant = `CASE WHEN timestamp LIKE '%Z' OR substr(timestamp,12) GLOB '*[+-]??:??'
+    THEN julianday(timestamp) ELSE julianday(timestamp, 'utc') END`;
 
 class SQLiteManager {
 
-    getLocalTimeString() {
-        // 获取当前本地时间（东八区）
-        const now = new Date();
-        const year = now.getFullYear();
-        const month = String(now.getMonth() + 1).padStart(2, '0');
-        const day = String(now.getDate()).padStart(2, '0');
-        const hours = String(now.getHours()).padStart(2, '0');
-        const minutes = String(now.getMinutes()).padStart(2, '0');
-        const seconds = String(now.getSeconds()).padStart(2, '0');
-        const localTimeString = `${year}-${month}-${day} ${hours}:${minutes}:${seconds}`;
-        return localTimeString;
-    }
-    
     constructor(dbPath = path.join(__dirname, '..', 'database.db')) {
         this.dbPath = dbPath;
         this.db = null;
@@ -34,6 +28,8 @@ class SQLiteManager {
             const db = new sqlite3.Database(this.dbPath, err => err ? reject(err) : resolve(db));
         });
         this.db.configure('busyTimeout', 5000);
+        this.store = new SQLiteStore(this.db);
+        await this.store.run('PRAGMA foreign_keys = ON');
         await this.createTables();
         this.courses = new CourseStore(this.db);
         await this.courses.migrate();
@@ -182,120 +178,35 @@ class SQLiteManager {
             );
         `;
 
-        return new Promise((resolve, reject) => {
-            this.db.run(createSessionsTableQuery, (err) => {
-                if (err) {
-                    reject(err);
-                } else {
-                    this.db.run(createItemsTableQuery, (err) => {
-                        if (err) {
-                            reject(err);
-                        } else {
-                            this.db.run(createCategoryTableQuery, (err) => {
-                                if (err) {
-                                    reject(err);
-                                } else {
-                                    this.db.run(createCycleTableQuery, (err) => {
-                                        if (err) {
-                                            reject(err);
-                                        } else {
-                                            this.db.run(createCourseTableQuery, (err) => {
-                                                if (err) {
-                                                    reject(err);
-                                                } else {
-                                                    this.db.run(createRenewalCategoryTableQuery, (err) => {
-                                                        if (err) {
-                                                            reject(err);
-                                                        } else {
-                                                            this.db.run(createRenewalTableQuery, (err) => {
-                                                                if (err) {
-                                                                    reject(err);
-                                                                } else {
-                                                                    // 新增：创建 project 表
-                                                                    this.db.run(createProjectTableQuery, (err) => {
-                                                                        if (err) {
-                                                                            reject(err);
-                                                                        } else {
-                                                                            // 新增：创建 project_record 表
-                                                                            this.db.run(createProjectRecordTableQuery, (err) => {
-                                                                                if (err) {
-                                                                                    reject(err);
-                                                                                } else {
-                                                                                    // 创建 config 表
-                                                                                    this.db.run(createConfigTableQuery, (err) => {
-                                                                                        if (err) {
-                                                                                            reject(err);
-                                                                                        } else {
-                                                                                            // 创建 checklist 表
-                                                                                            this.db.run(createChecklistTableQuery, (err) => {
-                                                                                                if (err) {
-                                                                                                    reject(err);
-                                                                                                } else {
-                                                                                                    // 创建 checklist_item 表
-                                                                                                    this.db.run(createChecklistItemTableQuery, (err) => {
-                                                                                                        if (err) {
-                                                                                                            reject(err);
-                                                                                                        } else {
-                                                                                                            resolve();
-                                                                                                        }
-                                                                                                    });
-                                                                                                }
-                                                                                            });
-                                                                                        }
-                                                                                    });
-                                                                                }
-                                                                            });
-                                                                        }
-                                                                    });
-                                                                }
-                                                            });
-                                                        }
-                                                    });
-                                                }
-                                            });
-                                        }
-                                    });
-                                }
-                            });
-                        }
-                    });
-                }
-            });
+        for (const sql of [
+            createSessionsTableQuery, createItemsTableQuery, createCategoryTableQuery,
+            createCycleTableQuery, createCourseTableQuery, createRenewalCategoryTableQuery,
+            createRenewalTableQuery, createProjectTableQuery, createProjectRecordTableQuery,
+            createConfigTableQuery, createChecklistTableQuery, createChecklistItemTableQuery
+        ]) await this.store.run(sql);
+    }
+
+    async initializeConfig() {
+        const db = this.store;
+        await db.transaction(true, async () => {
+            const columns = await db.all('PRAGMA table_info(items)');
+            if (!columns.some(c => c.name === 'completed_at')) {
+                await db.run('ALTER TABLE items ADD COLUMN completed_at TEXT');
+            }
+            // Earlier versions appended a row after every update. Keep the latest value.
+            await db.run(`DELETE FROM config WHERE config IN ('teaching','image_storage_limit')
+                AND rowid NOT IN (SELECT MAX(rowid) FROM config GROUP BY config)`);
+            await db.run(`CREATE UNIQUE INDEX IF NOT EXISTS agenda_settings
+                ON config(config) WHERE config IN ('teaching','image_storage_limit')`);
+            await db.run(`INSERT OR IGNORE INTO config (config,value)
+                VALUES ('teaching','1'), ('image_storage_limit',?)`, [String(50 * 1024 * 1024)]);
         });
     }
 
-    // 检查并初始化配置表
-    async initializeConfig() {
-        return new Promise((resolve, reject) => {
-            if (!this.db) {
-                reject(new Error('Database not initialized'));
-            }
-            
-            // 检查并确保 teaching 与 image_storage_limit 配置存在
-            const ensureConfig = (key, defaultValue) => {
-                return new Promise((res, rej) => {
-                    const q = `SELECT value FROM config WHERE config = ?`;
-                    this.db.get(q, [key], (err, row) => {
-                        if (err) return rej(err);
-                        if (!row) {
-                            const insertQuery = `INSERT INTO config (config, value) VALUES (?, ?)`;
-                            this.db.run(insertQuery, [key, String(defaultValue)], (err) => {
-                                if (err) return rej(err);
-                                return res();
-                            });
-                        } else {
-                            return res();
-                        }
-                    });
-                });
-            };
-
-            // teaching 默认 '1'，image_storage_limit 默认 50MB
-            Promise.all([
-                ensureConfig('teaching', '1'),
-                ensureConfig('image_storage_limit', String(50 * 1024 * 1024))
-            ]).then(() => resolve()).catch(reject);
-        });
+    async setConfig(key, value) {
+        await this.store.run(`INSERT INTO config (config,value) VALUES (?,?)
+            ON CONFLICT(config) WHERE config IN ('teaching','image_storage_limit')
+            DO UPDATE SET value = excluded.value`, [key, String(value)]);
     }
 
     // 获取图片存储限制（字节），若未设置返回默认值（50MB）
@@ -318,24 +229,7 @@ class SQLiteManager {
 
     // 设置图片存储限制（以字节字符串形式存储）
     async setImageStorageLimit(limitValue) {
-        return new Promise((resolve, reject) => {
-            if (!this.db) {
-                reject(new Error('Database not initialized'));
-            }
-
-            const updateQuery = `UPDATE config SET value = ? WHERE config = 'image_storage_limit'`;
-            this.db.run(updateQuery, [String(limitValue)], (err) => {
-                if (err) return reject(err);
-
-                if (this.db.changes > 0) return resolve();
-
-                const insertQuery = `INSERT INTO config (config, value) VALUES ('image_storage_limit', ?)`;
-                this.db.run(insertQuery, [String(limitValue)], (err) => {
-                    if (err) return reject(err);
-                    resolve();
-                });
-            });
-        });
+        return this.setConfig('image_storage_limit', limitValue);
     }
 
     async validateSession(session) {
@@ -375,7 +269,7 @@ class SQLiteManager {
                 INSERT INTO category (name, color, note, metadata)
                 VALUES (?, ?, ?, ?)
             `;
-            this.db.run(query, [name, color, note, metadata], function(err) {
+            this.db.run(query, [name, agendaColor(color), note, metadata], function(err) {
                 if (err) {
                     reject(err);
                 } else {
@@ -396,7 +290,7 @@ class SQLiteManager {
                 SET name = ?, color = ?, note = ?, metadata = ?
                 WHERE id = ?
             `;
-            this.db.run(query, [name, color, note, metadata, id], function(err) {
+            this.db.run(query, [name, agendaColor(color), note, metadata, id], function(err) {
                 if (err) {
                     reject(err);
                 } else {
@@ -543,8 +437,8 @@ class SQLiteManager {
 
             const query = `
                 UPDATE items
-                SET done = 0
-                WHERE id = ?
+                SET done = 0, completed_at = NULL
+                WHERE id = ? AND archived = 0
             `;
 
             this.db.run(query, [itemId], function(err) {
@@ -552,7 +446,7 @@ class SQLiteManager {
                     console.error('Error marking item as undone:', err.message);
                     reject({ success: false, message: '恢复失败' });
                 } else {
-                    resolve({ success: true, message: '事项已恢复为未完成' });
+                    resolve(this.changes ? { success: true, message: '事项已恢复为未完成' } : { success: false, message: '事项不存在' });
                 }
             });
         });
@@ -567,15 +461,16 @@ class SQLiteManager {
 
             const query = `
                 UPDATE cycle
-                SET next = DATETIME(next, '+1 day')
-                WHERE id = ?
+                SET next = strftime('%Y-%m-%dT00:00:00', substr(next,1,10), '+1 day')
+                WHERE id = ? AND archived = 0 AND done = 0 AND date(substr(next,1,10), '+1 day') IS NOT NULL
             `;
 
             this.db.run(query, [cycleId], function(err) {
                 if (err) {
                     reject(err);
                 } else {
-                    resolve({ success: true, message: '循环的下次执行日期已推迟一天' });
+                    resolve(this.changes ? { success: true, message: '循环的下次执行日期已推迟一天' }
+                        : { success: false, message: '循环未找到' });
                 }
             });
         });
@@ -591,7 +486,7 @@ class SQLiteManager {
                 INSERT INTO renewal_category (name, color, note)
                 VALUES (?, ?, ?)
             `;
-            this.db.run(query, [name, color, note], function(err) {
+            this.db.run(query, [name, agendaColor(color), note], function(err) {
                 if (err) {
                     reject(err);
                 } else {
@@ -609,10 +504,10 @@ class SQLiteManager {
             }
             const query = `
                 UPDATE renewal_category
-                SET name = ?, color = ?, note = ?
+                SET name = ?, color = ?, note = COALESCE(?, note)
                 WHERE id = ?
             `;
-            this.db.run(query, [name, color, note, id], function(err) {
+            this.db.run(query, [name, agendaColor(color), note, id], function(err) {
                 if (err) {
                     reject(err);
                 } else {
@@ -630,7 +525,7 @@ class SQLiteManager {
             }
             const query = `
                 DELETE FROM renewal_category
-                WHERE id = ?
+                WHERE id = ? AND NOT EXISTS (SELECT 1 FROM renewal WHERE category_id = renewal_category.id)
             `;
             this.db.run(query, [id], function(err) {
                 if (err) {
@@ -676,162 +571,60 @@ class SQLiteManager {
 
     // 新增：创建项目
     async createProject(name, description, color) {
-        return new Promise((resolve, reject) => {
-            if (!this.db) {
-                reject(new Error('Database not initialized'));
-            }
-            const query = `
-                INSERT INTO project (name, description, color)
-                VALUES (?, ?, ?)
-            `;
-            this.db.run(query, [name, description, color], function(err) {
-                if (err) {
-                    reject(err);
-                } else {
-                    resolve(this.lastID);
-                }
-            });
-        });
+        const result = await this.store.run(
+            'INSERT INTO project (name, description, color) VALUES (?, ?, ?)',
+            [name, description, agendaColor(color)]);
+        return result.id;
     }
 
-    // 新增：更新项目
     async updateProject(id, name, description, color) {
-        return new Promise((resolve, reject) => {
-            if (!this.db) {
-                reject(new Error('Database not initialized'));
-            }
-            const query = `
-                UPDATE project
-                SET name = ?, description = ?, color = ?
-                WHERE id = ?
-            `;
-            this.db.run(query, [name, description, color, id], function(err) {
-                if (err) {
-                    reject(err);
-                } else {
-                    resolve(this.changes > 0);
-                }
-            });
-        });
+        const result = await this.store.run(`UPDATE project
+            SET name = ?, description = COALESCE(?,description), color = COALESCE(NULLIF(?,''),color,'#409eff')
+            WHERE id = ? AND deleted = 0`, [name, description, color ? agendaColor(color) : null, id]);
+        return result.changes > 0;
     }
 
-    // 新增：删除项目（软删除）
     async deleteProject(id) {
-        return new Promise((resolve, reject) => {
-            if (!this.db) {
-                reject(new Error('Database not initialized'));
-            }
-            const query = `
-                UPDATE project
-                SET deleted = 1
-                WHERE id = ?
-            `;
-            this.db.run(query, [id], function(err) {
-                if (err) {
-                    reject(err);
-                } else {
-                    resolve(this.changes > 0);
-                }
-            });
-        });
+        const result = await this.store.run('UPDATE project SET deleted = 1 WHERE id = ? AND deleted = 0', [id]);
+        return result.changes > 0;
     }
 
-    // 新增：获取所有未删除的项目
-    async getProjects() {
-        return new Promise((resolve, reject) => {
-            if (!this.db) {
-                reject(new Error('Database not initialized'));
-            }
-            this.db.all('SELECT * FROM project WHERE deleted = 0', [], (err, rows) => {
-                if (err) {
-                    reject(err);
-                } else {
-                    resolve(rows);
-                }
-            });
-        });
+    async getProjects(start, end) {
+        // One query for the selected device-local day. Days can have 23 or 25 hours.
+        const rows = start == null ? await this.store.all('SELECT * FROM project WHERE deleted = 0')
+            : await this.store.all(`SELECT p.*, COALESCE(r.n, 0) AS participation_count
+                FROM project p LEFT JOIN (
+                    SELECT project_id, COUNT(*) AS n FROM project_record
+                    WHERE ${projectInstant} >= julianday(?, 'unixepoch')
+                        AND ${projectInstant} < julianday(?, 'unixepoch')
+                    GROUP BY project_id
+                ) r ON r.project_id = p.id WHERE p.deleted = 0`, [start, end]);
+        return rows.map(row => ({ ...row, color: agendaColor(row.color) }));
     }
 
-    // 新增：根据ID获取项目
     async getProjectById(id) {
-        return new Promise((resolve, reject) => {
-            if (!this.db) {
-                reject(new Error('Database not initialized'));
-            }
-            this.db.get('SELECT * FROM project WHERE id = ? AND deleted = 0', [id], (err, row) => {
-                if (err) {
-                    reject(err);
-                } else {
-                    resolve(row);
-                }
-            });
-        });
+        const row = await this.store.get('SELECT * FROM project WHERE id = ? AND deleted = 0', [id]);
+        return row && { ...row, color: agendaColor(row.color) };
     }
 
     // 新增：参与项目（创建项目记录）
     async participateInProject(projectId) {
-        return new Promise((resolve, reject) => {
-            if (!this.db) {
-                reject(new Error('Database not initialized'));
-            }
-            
-            // 先检查项目是否存在且未被删除
-            this.getProjectById(projectId).then(project => {
-                if (!project) {
-                    reject(new Error('Project not found or deleted'));
-                    return;
-                }
-                                
-                const query = `
-                    INSERT INTO project_record (project_id, timestamp)
-                    VALUES (?, ?)
-                `;
-                this.db.run(query, [projectId, this.getLocalTimeString()], function(err) {
-                    if (err) {
-                        reject(err);
-                    } else {
-                        resolve(this.lastID);
-                    }
-                });
-            }).catch(err => {
-                reject(err);
-            });
-        });
+        const result = await this.store.run(`INSERT INTO project_record (project_id, timestamp)
+            SELECT id, ? FROM project WHERE id = ? AND deleted = 0`, [new Date().toISOString(), projectId]);
+        if (!result.changes) throw new Error('Project not found or deleted');
+        return result.id;
     }
 
-    // 新增：获取项目的所有参与记录
     async getProjectRecords(projectId) {
-        return new Promise((resolve, reject) => {
-            if (!this.db) {
-                reject(new Error('Database not initialized'));
-            }
-            this.db.all('SELECT * FROM project_record WHERE project_id = ? ORDER BY timestamp DESC', [projectId], (err, rows) => {
-                if (err) {
-                    reject(err);
-                } else {
-                    resolve(rows);
-                }
-            });
-        });
+        return this.store.all(`SELECT id, project_id,
+            COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', ${projectInstant}),timestamp) AS timestamp
+            FROM project_record WHERE project_id = ? ORDER BY ${projectInstant} DESC, id DESC`, [projectId]);
     }
 
-    async getAllRenewals(session) {
-        return new Promise((resolve, reject) => {
-            if (!this.db) {
-                reject(new Error('Database not initialized'));
-            }
-            const query = `
-                SELECT * FROM renewal
-            `;
-            this.db.all(query, [session], (err, rows) => {
-                if (err) {
-                    reject(err);
-                } else {
-                    resolve(rows);
-                }
-            });
-        });
+    async getAllRenewals() {
+        return this.store.all('SELECT * FROM renewal');
     }
+
     async getRenewalsByCategory(categoryId) {
         return new Promise((resolve, reject) => {
             if (!this.db) {
@@ -948,39 +741,9 @@ class SQLiteManager {
 
     // 新增：设置教学状态
     async setTeachingStatus(teachingValue) {
-        return new Promise((resolve, reject) => {
-            if (!this.db) {
-                reject(new Error('Database not initialized'));
-            }
-            
-            // First try to update the existing record
-            const updateQuery = `UPDATE config SET value = ? WHERE config = 'teaching'`;
-            this.db.run(updateQuery, [teachingValue], (err) => {
-                if (err) {
-                    reject(err);
-                    return;
-                }
-                
-                // Check if any rows were affected
-                if (this.db.changes > 0) {
-                    // Successfully updated
-                    resolve();
-                } else {
-                    // No rows were updated, so insert a new record
-                    const insertQuery = `INSERT INTO config (config, value) VALUES ('teaching', ?)`;
-                    this.db.run(insertQuery, [teachingValue], (err) => {
-                        if (err) {
-                            reject(err);
-                        } else {
-                            resolve();
-                        }
-                    });
-                }
-            });
-        });
+        return this.setConfig('teaching', teachingValue);
     }
 
-    // 新增：创建检查表
     async createChecklist(name, orderIndex) {
         return new Promise((resolve, reject) => {
             if (!this.db) {
@@ -999,57 +762,28 @@ class SQLiteManager {
     }
 
     // 新增：获取所有检查表
-    async getChecklists() {
-        return new Promise((resolve, reject) => {
-            if (!this.db) {
-                reject(new Error('Database not initialized'));
+    async getChecklists(id = null) {
+        // A single SELECT provides a consistent header and items snapshot.
+        const rows = await this.store.all(`SELECT c.*, i.id AS item_id, i.name AS item_name,
+            i.order_index AS item_order, i.checked FROM checklist c
+            LEFT JOIN checklist_item i ON i.checklist_id = c.id
+            WHERE (? IS NULL OR c.id = ?)
+            ORDER BY c.order_index, c.id, i.order_index, i.id`, [id, id]);
+        const lists = new Map();
+        for (const row of rows) {
+            if (!lists.has(row.id)) {
+                lists.set(row.id, { id: row.id, name: row.name, order_index: row.order_index, items: [] });
             }
-            
-            const query = `SELECT * FROM checklist ORDER BY order_index ASC`;
-            this.db.all(query, [], (err, rows) => {
-                if (err) {
-                    reject(err);
-                } else {
-                    resolve(rows);
-                }
+            if (row.item_id != null) lists.get(row.id).items.push({
+                id: row.item_id, checklist_id: row.id, name: row.item_name,
+                order_index: row.item_order, checked: row.checked
             });
-        });
+        }
+        return Array.from(lists.values());
     }
 
-    // 新增：获取检查表详情（包括检查项）
-    async getChecklistDetails(checklistId) {
-        return new Promise((resolve, reject) => {
-            if (!this.db) {
-                reject(new Error('Database not initialized'));
-            }
-            
-            // 获取检查表信息
-            const checklistQuery = `SELECT * FROM checklist WHERE id = ?`;
-            this.db.get(checklistQuery, [checklistId], (err, checklistRow) => {
-                if (err) {
-                    reject(err);
-                    return;
-                }
-                
-                if (!checklistRow) {
-                    resolve(null);
-                    return;
-                }
-                
-                // 获取检查项信息
-                const itemsQuery = `SELECT * FROM checklist_item WHERE checklist_id = ? ORDER BY order_index ASC`;
-                this.db.all(itemsQuery, [checklistId], (err, itemRows) => {
-                    if (err) {
-                        reject(err);
-                    } else {
-                        resolve({
-                            ...checklistRow,
-                            items: itemRows
-                        });
-                    }
-                });
-            });
-        });
+    async getChecklistDetails(id) {
+        return (await this.getChecklists(id))[0] || null;
     }
 
     // 新增：更新检查表
@@ -1059,8 +793,8 @@ class SQLiteManager {
                 reject(new Error('Database not initialized'));
             }
             
-            const query = `UPDATE checklist SET name = ?, order_index = ? WHERE id = ?`;
-            this.db.run(query, [name, orderIndex, id], function(err) {
+            const query = `UPDATE checklist SET name = ?, order_index = COALESCE(?, order_index) WHERE id = ?`;
+            this.db.run(query, [name, orderIndex ?? null, id], function(err) {
                 if (err) {
                     reject(err);
                 } else {
@@ -1090,20 +824,9 @@ class SQLiteManager {
 
     // 新增：创建检查项
     async createChecklistItem(checklistId, name, orderIndex) {
-        return new Promise((resolve, reject) => {
-            if (!this.db) {
-                reject(new Error('Database not initialized'));
-            }
-            
-            const query = `INSERT INTO checklist_item (checklist_id, name, order_index) VALUES (?, ?, ?)`;
-            this.db.run(query, [checklistId, name, orderIndex], function(err) {
-                if (err) {
-                    reject(err);
-                } else {
-                    resolve(this.lastID);
-                }
-            });
-        });
+        const result = await this.store.run(`INSERT INTO checklist_item (checklist_id, name, order_index)
+            SELECT id, ?, ? FROM checklist WHERE id = ?`, [name, orderIndex, checklistId]);
+        return result.changes ? result.id : null;
     }
 
     // 新增：更新检查项
@@ -1113,8 +836,9 @@ class SQLiteManager {
                 reject(new Error('Database not initialized'));
             }
             
-            const query = `UPDATE checklist_item SET name = ?, order_index = ?, checked = ? WHERE id = ?`;
-            this.db.run(query, [name, orderIndex, checked ? 1 : 0, id], function(err) {
+            const query = `UPDATE checklist_item SET name = ?, order_index = COALESCE(?, order_index),
+                checked = COALESCE(?, checked) WHERE id = ?`;
+            this.db.run(query, [name, orderIndex ?? null, checked == null ? null : Number(checked), id], function(err) {
                 if (err) {
                     reject(err);
                 } else {

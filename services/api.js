@@ -2,6 +2,8 @@ const express = require('express');
 const router = express.Router();
 const SQLiteManager = require('./SQLiteManager'); // 引入 SQLiteManager
 const sqliteManager = new SQLiteManager(); // 实例化 SQLiteManager
+const CycleRules = require('../public/js/cycle_rules');
+const agendaColor = require('./agendaColor');
 const os = require('os'); // 引入 os 模块
 
 
@@ -137,13 +139,15 @@ router.post('/updateItem', async (req, res) => {
         const query = `
             UPDATE items
             SET title = ?, description = ?, deadline = ?, planned_time = ?, category = ?
-            WHERE id = ?
+            WHERE id = ? AND archived = 0
         `;
 
         sqliteManager.db.run(query, [title, description || null, deadline || null, planned_time || null, JSON.stringify(categoryIds), itemId], function(err) {
             if (err) {
                 console.error('Error updating item:', err.message);
                 res.status(500).json({ success: false, message: '更新失败' });
+            } else if (!this.changes) {
+                res.status(404).json({ success: false, message: '事项不存在' });
             } else {
                 res.json({ success: true, message: '事项更新成功' });
             }
@@ -182,13 +186,15 @@ router.post('/updateItemMetadata', async (req, res) => {
         const query = `
             UPDATE items
             SET metadata = ?
-            WHERE id = ?
+            WHERE id = ? AND archived = 0
         `;
 
         sqliteManager.db.run(query, [metadata, itemId], function(err) {
             if (err) {
                 console.error('Error updating item metadata:', err.message);
                 res.status(500).json({ success: false, message: '更新失败' });
+            } else if (!this.changes) {
+                res.status(404).json({ success: false, message: '事项不存在' });
             } else {
                 res.json({ success: true, message: '事项元数据已更新' });
             }
@@ -225,14 +231,16 @@ router.post('/markItemAsDone', async (req, res) => {
 
         const query = `
             UPDATE items
-            SET done = 1
-            WHERE id = ?
+            SET done = 1, completed_at = COALESCE(completed_at, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+            WHERE id = ? AND archived = 0
         `;
 
         sqliteManager.db.run(query, [itemId], function(err) {
             if (err) {
                 console.error('Error marking item as done:', err.message);
                 res.status(500).json({ success: false, message: '标记失败' });
+            } else if (!this.changes) {
+                res.status(404).json({ success: false, message: '事项不存在' });
             } else {
                 res.json({ success: true, message: '事项已标记为完成' });
             }
@@ -271,7 +279,7 @@ router.post('/markItemAsUndone', async (req, res) => {
         const result = await sqliteManager.markItemAsUndone(itemId);
 
         if (!result.success) {
-            return res.status(500).json({ success: false, message: result.message });
+            return res.status(404).json({ success: false, message: result.message });
         }
 
         res.json({ success: true, message: '事项已恢复为未完成' });
@@ -360,13 +368,15 @@ router.post('/deleteItem', async (req, res) => {
         const query = `
             UPDATE items
             SET archived = 1
-            WHERE id = ?
+            WHERE id = ? AND archived = 0
         `;
 
         sqliteManager.db.run(query, [itemId], function(err) {
             if (err) {
                 console.error('Error deleting item:', err.message);
                 res.status(500).json({ success: false, message: '删除失败' });
+            } else if (!this.changes) {
+                res.status(404).json({ success: false, message: '事项不存在' });
             } else {
                 res.json({ success: true, message: '事项已删除' });
             }
@@ -403,6 +413,12 @@ router.post('/getCategories', async (req, res) => {
     }
 });
 
+// Legacy rows can store arrays of text IDs or numeric IDs. Match complete values.
+const activeCategoryMatch = `archived = 0 AND done = 0 AND EXISTS (
+    SELECT 1 FROM json_each(CASE WHEN json_valid(items.category) THEN items.category ELSE '[]' END)
+    WHERE CAST(value AS TEXT) = ?
+)`;
+
 // 根据分类 ID 获取该分类下的所有事项
 router.post('/getItemsByCategory', async (req, res) => {
     const categoryId = req.body.id; // 修改: 从请求体中获取分类 ID
@@ -428,14 +444,8 @@ router.post('/getItemsByCategory', async (req, res) => {
             return res.status(401).json({ success: false, message: '会话无效' });
         }
 
-        // 修改: 使用更灵活的查询逻辑，确保能够匹配分类 ID，并且只返回未被删除且未被完成的事项
-        const query = `
-            SELECT * FROM items 
-            WHERE (JSON_EXTRACT(category, '$') LIKE ? OR JSON_EXTRACT(category, '$') LIKE ?)
-            AND archived = 0
-            AND done = 0
-        `;
-        const params = [`%${categoryId}%`, `%,${categoryId}%`];
+        const query = `SELECT * FROM items WHERE ${activeCategoryMatch}`;
+        const params = [String(categoryId)];
 
         sqliteManager.db.all(query, params, (err, rows) => {
             if (err) {
@@ -522,7 +532,7 @@ router.post('/createCategory', async (req, res) => {
 
         const { name, color, note, metadata } = req.body;
 
-        if (!name || !color || !note) {
+        if (typeof name !== 'string' || !name.trim() || !color || (note != null && typeof note !== 'string')) {
             return res.status(400).json({ success: false, message: '缺少必要字段' });
         }
 
@@ -531,7 +541,7 @@ router.post('/createCategory', async (req, res) => {
             VALUES (?, ?, ?, ?)
         `;
 
-        sqliteManager.db.run(query, [name, color, note, metadata || null], function(err) {
+        sqliteManager.db.run(query, [name, agendaColor(color), note ?? '', metadata || null], function(err) {
             if (err) {
                 console.error('Error creating category:', err.message);
                 res.status(500).json({ success: false, message: '创建失败' });
@@ -576,20 +586,22 @@ router.put('/updateCategory/:id', async (req, res) => {
 
         const { name, color, note, metadata } = req.body;
 
-        if (!name || !color || !note) {
+        if (typeof name !== 'string' || !name.trim() || !color || (note != null && typeof note !== 'string')) {
             return res.status(400).json({ success: false, message: '缺少必要字段' });
         }
 
         const query = `
             UPDATE category
-            SET name = ?, color = ?, note = ?, metadata = ?
+            SET name = ?, color = ?, note = COALESCE(?,note), metadata = COALESCE(?,metadata)
             WHERE id = ?
         `;
 
-        sqliteManager.db.run(query, [name, color, note, metadata || null, categoryId], function(err) {
+        sqliteManager.db.run(query, [name, agendaColor(color), note, metadata || null, categoryId], function(err) {
             if (err) {
                 console.error('Error updating category:', err.message);
                 res.status(500).json({ success: false, message: '更新失败' });
+            } else if (!this.changes) {
+                res.status(404).json({ success: false, message: '分类不存在' });
             } else {
                 res.json({ success: true, message: '分类更新成功' });
             }
@@ -629,39 +641,16 @@ router.post('/deleteCategory', async (req, res) => {
             return res.status(401).json({ success: false, message: '会话无效' });
         }
 
-        // 检查分类下是否有未完成的事项
-        const queryCheckItems = `
-            SELECT COUNT(*) as count 
-            FROM items 
-            WHERE (JSON_EXTRACT(category, '$') LIKE ? OR JSON_EXTRACT(category, '$') LIKE ?)
-            AND archived = 0
-        `;
-        const paramsCheckItems = [`%${categoryId}%`, `%,${categoryId}%`];
-
-        sqliteManager.db.get(queryCheckItems, paramsCheckItems, async (err, result) => {
-            if (err) {
-                console.error('Error checking items for category:', err.message);
-                res.status(500).json({ success: false, message: '检查分类事项失败' });
-            } else if (result.count > 0) {
-                // 如果分类下有未完成的事项，不允许删除
-                res.status(400).json({ success: false, message: '该分类下有未完成的事项，无法删除' });
-            } else {
-                // 删除分类
-                const queryDeleteCategory = `
-                    DELETE FROM category
-                    WHERE id = ?
-                `;
-
-                sqliteManager.db.run(queryDeleteCategory, [categoryId], function(err) {
-                    if (err) {
-                        console.error('Error deleting category:', err.message);
-                        res.status(500).json({ success: false, message: '删除失败' });
-                    } else {
-                        res.json({ success: true, message: '分类已删除' });
-                    }
-                });
+        const result = await sqliteManager.store.run(
+            `DELETE FROM category WHERE id = ? AND NOT EXISTS (SELECT 1 FROM items WHERE ${activeCategoryMatch})`,
+            [categoryId, String(categoryId)]);
+        if (!result.changes) {
+            if (!await sqliteManager.getCategoryById(categoryId)) {
+                return res.status(404).json({ success: false, message: '分类不存在' });
             }
-        });
+            return res.status(400).json({ success: false, message: '该分类下有未完成的事项，无法删除' });
+        }
+        res.json({ success: true, message: '分类已删除' });
     } catch (err) {
         console.error('Error deleting category:', err.message);
         res.status(500).json({ success: false, message: '删除失败' });
@@ -799,8 +788,8 @@ router.post('/setImageStorageLimit', async (req, res) => {
         return res.status(401).json({ success: false, message: '未授权' });
     }
 
-    const n = parseInt(limit, 10);
-    if (!Number.isFinite(n) || n <= 0) {
+    const n = typeof limit === 'string' && /^\d+$/.test(limit) ? Number(limit) : limit;
+    if (!Number.isSafeInteger(n) || n <= 0) {
         return res.status(400).json({ success: false, message: '无效的限制值' });
     }
 
@@ -844,7 +833,8 @@ router.post('/createCycle', async (req, res) => {
 
         const { name, note, cycle, next, config } = req.body;
 
-        if (!name || !cycle || !next) {
+        if (typeof name !== 'string' || !name.trim() || !CycleRules.localDay(next) ||
+            !CycleRules.days(cycle, config)) {
             return res.status(400).json({ success: false, message: '缺少必要字段' });
         }
 
@@ -853,7 +843,7 @@ router.post('/createCycle', async (req, res) => {
             VALUES (?, ?, ?, ?)
         `;
 
-        sqliteManager.db.run(query, [name, note || null, JSON.stringify({cycle: cycle, config: config}), next], function(err) {
+        sqliteManager.db.run(query, [name, note || null, JSON.stringify({ cycle, config: JSON.stringify(CycleRules.config(config)) }), next], function(err) {
             if (err) {
                 console.error('Error creating cycle:', err.message);
                 res.status(500).json({ success: false, message: '创建失败' });
@@ -919,20 +909,23 @@ router.post('/updateCycle', async (req, res) => {
 
         const { name, note, cycle, next, config } = req.body;
 
-        if (!name || !cycle || !next) {
+        if (typeof name !== 'string' || !name.trim() || !CycleRules.localDay(next) ||
+            !CycleRules.days(cycle, config)) {
             return res.status(400).json({ success: false, message: '缺少必要字段' });
         }
 
         const query = `
             UPDATE cycle
             SET name = ?, note = ?, cycle = ?, next = ?
-            WHERE id = ?
+            WHERE id = ? AND archived = 0 AND done = 0
         `;
 
-        sqliteManager.db.run(query, [name, note || null, JSON.stringify({cycle: cycle, config: config}), next, cycleId], function(err) {
+        sqliteManager.db.run(query, [name, note || null, JSON.stringify({ cycle, config: JSON.stringify(CycleRules.config(config)) }), next, cycleId], function(err) {
             if (err) {
                 console.error('Error updating cycle:', err.message);
                 res.status(500).json({ success: false, message: '更新失败' });
+            } else if (!this.changes) {
+                res.status(404).json({ success: false, message: '循环未找到' });
             } else {
                 res.json({ success: true, message: '循环已更新' });
             }
@@ -948,7 +941,7 @@ router.post('/updateCycleNextTime', async (req, res) => {
     const cycleId = req.body.id;
     const nextTime = req.body.nexttime;
 
-    if (!cycleId || !nextTime) {
+    if (!cycleId || !CycleRules.localDay(nextTime)) {
         return res.status(400).json({ success: false, message: '缺少必要字段' });
     }
 
@@ -968,20 +961,17 @@ router.post('/updateCycleNextTime', async (req, res) => {
             return res.status(401).json({ success: false, message: '会话无效' });
         }
 
-        const query = `
-            UPDATE cycle
-            SET next = ?
-            WHERE id = ?
-        `;
-
-        sqliteManager.db.run(query, [nextTime, cycleId], function(err) {
-            if (err) {
-                console.error('Error updating cycle next time:', err.message);
-                res.status(500).json({ success: false, message: '更新失败' });
-            } else {
-                res.json({ success: true, message: '循环下次执行时间已更新' });
-            }
-        });
+        // 'next' is a calendar day. Legacy timestamps can carry a time and an offset.
+        const db = sqliteManager.store;
+        const result = await db.run(`UPDATE cycle SET next = ?
+            WHERE id = ? AND archived = 0 AND done = 0
+                AND (next IS NULL OR substr(next,1,10) < ?)`, [nextTime, cycleId, nextTime.slice(0, 10)]);
+        if (!result.changes) {
+            const active = await db.get('SELECT id FROM cycle WHERE id = ? AND archived = 0 AND done = 0', [cycleId]);
+            if (active) return res.status(409).json({ success: false, message: '更新失败' });
+            return res.status(404).json({ success: false, message: '循环未找到' });
+        }
+        res.json({ success: true, message: '循环下次执行时间已更新' });
     } catch (err) {
         console.error('Error updating cycle next time:', err.message);
         res.status(500).json({ success: false, message: '更新失败' });
@@ -1014,13 +1004,15 @@ router.post('/deleteCycle', async (req, res) => {
 
         const query = `
             DELETE FROM cycle
-            WHERE id = ?
+            WHERE id = ? AND archived = 0 AND done = 0
         `;
 
         sqliteManager.db.run(query, [cycleId], function(err) {
             if (err) {
                 console.error('Error deleting cycle:', err.message);
                 res.status(500).json({ success: false, message: '删除失败' });
+            } else if (!this.changes) {
+                res.status(404).json({ success: false, message: '循环未找到' });
             } else {
                 res.json({ success: true, message: '循环已删除' });
             }
@@ -1059,7 +1051,7 @@ router.post('/delayCycleNextDate', async (req, res) => {
         const result = await sqliteManager.delayCycleNextDate(cycleId);
 
         if (!result.success) {
-            return res.status(500).json({ success: false, message: result.message });
+            return res.status(404).json({ success: false, message: result.message });
         }
 
         res.json({ success: true, message: '循环的下次执行日期已推迟一天' });
@@ -1069,40 +1061,6 @@ router.post('/delayCycleNextDate', async (req, res) => {
     }
 });
 
-// 新增：判断日期是否符合循环配置
-function isCycleMatch(nextDateRaw, cycleConfig, date) {
-    const { cycle, config } = JSON.parse(cycleConfig);
-
-    // 修改：正确解析日期
-    const year = parseInt(date.slice(0, 4), 10);
-    const month = parseInt(date.slice(4, 6), 10);
-    const day = parseInt(date.slice(6, 8), 10);
-
-    // 判断nextDate是否是date
-    const nextDate = new Date(nextDateRaw);
-    if (nextDate.getFullYear() === year && nextDate.getMonth() === month - 1 && nextDate.getDate() === day) {
-        return true;
-    }
-
-    switch (cycle) {
-        case 'daily':
-            return true; // 每日循环，默认匹配
-        case 'weekly':
-            const weekday = new Date(year, month - 1, day).getDay(); // 获取星期几（0-6）
-            const parsedConfig = JSON.parse(config); // 解析 config 字符串
-            const daysOfWeek = parsedConfig.day.split(',').map(Number); // 支持多个星期几
-            return daysOfWeek.includes(weekday);
-        case 'monthly':
-            return day === Number(JSON.parse(config).day);
-        case 'monthly_last': // 新增：支持每月倒数第几天
-            const lastDayOfMonth = new Date(year, month, 0).getDate(); // 当月最后一天
-            return day === Number(lastDayOfMonth - JSON.parse(config).day + 1);
-        default:
-            return false;
-    }
-}
-
-// 修改：获取当天需要执行的循环事项 API
 router.post('/getTodayCycles', async (req, res) => {
     try {
         // 确保 SQLiteManager 已初始化
@@ -1128,17 +1086,19 @@ router.post('/getTodayCycles', async (req, res) => {
         // 从请求体中获取日期
         const date = req.body.date;
 
-        if (!date || !/^\d{8}$/.test(date)) {
+        const target = typeof date === 'string' && /^\d{8}$/.test(date)
+            ? CycleRules.localDay(`${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6)}`) : null;
+        if (!target) {
             return res.status(400).json({ success: false, message: '无效的日期格式，应为 YYYYMMDD' });
         }
 
         // 将日期转换为 SQL 可用的格式
-        const formattedDate = `${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6, 8)}T00:00:00`;
+        const formattedDate = `${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6, 8)}`;
         
         // 查询当天需要执行的循环事项
         const query = `
             SELECT * FROM cycle 
-            WHERE next <= ? AND archived = 0 AND done = 0
+            WHERE substr(next,1,10) <= ? AND archived = 0 AND done = 0
         `;
 
         sqliteManager.db.all(query, [formattedDate], (err, rows) => {
@@ -1147,7 +1107,7 @@ router.post('/getTodayCycles', async (req, res) => {
                 res.status(500).json({ success: false, message: '获取循环事项失败' });
             } else {
                 // 过滤出符合条件的循环事项
-                const filteredCycles = rows.filter(row => isCycleMatch(row.next, row.cycle, date));
+                const filteredCycles = rows.filter(row => CycleRules.due(row, target));
                 res.json({ success: true, cycles: filteredCycles });
             }
         });
@@ -1184,6 +1144,14 @@ router.post('/getAllRenewals', async (req, res) => {
 });
 
 // 创建续费项目
+function validRenewal({ name, categoryId, expiryDate, reminderDays }) {
+    const integer = v => typeof v === 'number' ? Number.isSafeInteger(v)
+        : typeof v === 'string' && /^\d+$/.test(v) && Number.isSafeInteger(Number(v));
+    return typeof name === 'string' && name.trim() && integer(categoryId) && Number(categoryId) > 0 &&
+        typeof expiryDate === 'string' && expiryDate.length === 10 && CycleRules.localDay(expiryDate) &&
+        integer(reminderDays) && Number(reminderDays) >= 0 && Number(reminderDays) <= 3650;
+}
+
 router.post('/createRenewals', async (req, res) => {
     const session = req.body.session;
 
@@ -1197,12 +1165,15 @@ router.post('/createRenewals', async (req, res) => {
             return res.status(401).json({ success: false, message: '会话无效' });
         }
         const { name, description, categoryId, expiryDate, reminderDays } = req.body;
-        if (!name || !categoryId || !expiryDate || reminderDays === undefined) {
+        if (!validRenewal(req.body) || !(await sqliteManager.getRenewalCategoryById(categoryId))) {
             return res.status(400).json({ success: false, message: '缺少必要字段' });
         }
         await sqliteManager.createRenewal(name, description, categoryId, expiryDate, reminderDays);
         res.json({ success: true, message: '续费项目创建成功' });
     } catch (err) {
+        if (err.code === 'SQLITE_CONSTRAINT') {
+            return res.status(409).json({ success: false, message: '续费分类未找到' });
+        }
         console.error('Error creating renewal:', err.message);
         res.status(500).json({ success: false, message: '创建续费项目失败' });
     }
@@ -1223,12 +1194,17 @@ router.put('/updateRenewals/:id', async (req, res) => {
         }
         const { id } = req.params;
         const { name, description, categoryId, expiryDate, reminderDays } = req.body;
-        if (!id || !name || !categoryId || !expiryDate || reminderDays === undefined) {
+        if (!validRenewal(req.body) || !(await sqliteManager.getRenewalCategoryById(categoryId))) {
             return res.status(400).json({ success: false, message: '缺少必要字段' });
         }
-        await sqliteManager.updateRenewal(id, name, description, categoryId, expiryDate, reminderDays);
+        if (!(await sqliteManager.updateRenewal(id, name, description, categoryId, expiryDate, reminderDays))) {
+            return res.status(404).json({ success: false, message: '续费项目未找到' });
+        }
         res.json({ success: true, message: '续费项目更新成功' });
     } catch (err) {
+        if (err.code === 'SQLITE_CONSTRAINT') {
+            return res.status(409).json({ success: false, message: '续费分类未找到' });
+        }
         console.error('Error updating renewal:', err.message);
         res.status(500).json({ success: false, message: '更新续费项目失败' });
     }
@@ -1251,7 +1227,9 @@ router.delete('/deleteRenewals/:id', async (req, res) => {
         if (!id) {
             return res.status(400).json({ success: false, message: '缺少续费项目 ID' });
         }
-        await sqliteManager.deleteRenewal(id);
+        if (!(await sqliteManager.deleteRenewal(id))) {
+            return res.status(404).json({ success: false, message: '续费项目未找到' });
+        }
         res.json({ success: true, message: '续费项目删除成功' });
     } catch (err) {
         console.error('Error deleting renewal:', err.message);
@@ -1294,7 +1272,7 @@ router.post('/createRenewalCategories', async (req, res) => {
             return res.status(401).json({ success: false, message: '会话无效' });
         }
         const { name, color, description } = req.body;
-        if (!name || !color) {
+        if (typeof name !== 'string' || !name.trim() || !color) {
             return res.status(400).json({ success: false, message: '缺少必要字段' });
         }
         await sqliteManager.createRenewalCategory(name, color, description);
@@ -1346,10 +1324,12 @@ router.put('/updateRenewalCategories/:id', async (req, res) => {
         }
         const { id } = req.params;
         const { name, description, color } = req.body;
-        if (!id || !name || !color) {
+        if (!id || typeof name !== 'string' || !name.trim() || !color) {
             return res.status(400).json({ success: false, message: '缺少必要字段' });
         }
-        await sqliteManager.updateRenewalCategory(id, name, color, description);
+        if (!(await sqliteManager.updateRenewalCategory(id, name, color, description))) {
+            return res.status(404).json({ success: false, message: '续费分类未找到' });
+        }
         res.json({ success: true, message: '续费分类更新成功' });
     } catch (err) {
         console.error('Error updating renewal category:', err.message);
@@ -1397,9 +1377,14 @@ router.post('/deleteRenewalCategories/:id', async (req, res) => {
         if (!id) {
             return res.status(400).json({ success: false, message: '缺少续费分类 ID' });
         }
-        await sqliteManager.deleteRenewalCategory(id);
+        if (!(await sqliteManager.deleteRenewalCategory(id))) {
+            return res.status(409).json({ success: false, message: '删除续费分类失败' });
+        }
         res.json({ success: true, message: '续费分类删除成功' });
     } catch (err) {
+        if (err.code === 'SQLITE_CONSTRAINT') {
+            return res.status(409).json({ success: false, message: '续费分类未找到' });
+        }
         console.error('Error deleting renewal category:', err.message);
         res.status(500).json({ success: false, message: '删除续费分类失败' });
     }
@@ -1423,7 +1408,7 @@ router.post('/createProject', async (req, res) => {
         }
         
         const { name, description, color } = req.body;
-        if (!name) {
+        if (typeof name !== 'string' || !name.trim()) {
             return res.status(400).json({ success: false, message: '项目名称不能为空' });
         }
         
@@ -1456,7 +1441,7 @@ router.put('/updateProject/:id', async (req, res) => {
         }
         
         const { name, description, color } = req.body;
-        if (!name) {
+        if (typeof name !== 'string' || !name.trim()) {
             return res.status(400).json({ success: false, message: '项目名称不能为空' });
         }
         
@@ -1519,7 +1504,12 @@ router.get('/getProjects', async (req, res) => {
             return res.status(401).json({ success: false, message: '会话无效' });
         }
         
-        const projects = await sqliteManager.getProjects();
+        const { start, end } = req.query;
+        if ((start != null || end != null) && (!Number.isSafeInteger(Number(start)) ||
+            !Number.isSafeInteger(Number(end)) || Number(end) <= Number(start))) {
+            return res.status(400).json({ success: false, message: '无效的日期格式' });
+        }
+        const projects = await sqliteManager.getProjects(start == null ? null : Number(start), Number(end));
         res.json({ success: true, projects });
     } catch (err) {
         console.error('Error fetching projects:', err.message);
@@ -1582,10 +1572,10 @@ router.post('/participateInProject', async (req, res) => {
         const recordId = await sqliteManager.participateInProject(projectId);
         res.json({ success: true, message: '参与项目记录创建成功', id: recordId });
     } catch (err) {
-        console.error('Error participating in project:', err.message);
         if (err.message === 'Project not found or deleted') {
             res.status(404).json({ success: false, message: '项目未找到或已被删除' });
         } else {
+            console.error('Error participating in project:', err.message);
             res.status(500).json({ success: false, message: '参与项目失败' });
         }
     }
@@ -1625,36 +1615,36 @@ router.get('/getProjectRecords/:projectId', async (req, res) => {
     }
 });
 
-// 新增：设置授课状态 API
-router.post('/setTeachingStatus', async (req, res) => {
-    const session = req.body.session;
-    const { teaching } = req.body;
 
-    if (!session) {
-        return res.status(401).json({ success: false, message: '未授权' });
-    }
-
-    // 验证 teaching 值是否为 '0' 或 '1'
-    if (teaching !== '0' && teaching !== '1') {
-        return res.status(400).json({ success: false, message: '无效的授课状态值' });
-    }
-
+// The edit transaction must never absorb unrelated requests from the normal API connection.
+const checklistEdits = new SQLiteManager();
+const saveChecklistItems = require('./checklistEdits');
+router.put('/saveChecklistItems/:id', async (req, res) => {
+    const { session, original, items } = req.body || {};
     try {
         await sqliteManager.init();
-        const isValid = await sqliteManager.validateSession(session);
-        if (!isValid) {
+        if (!session || !(await sqliteManager.validateSession(session))) {
             return res.status(401).json({ success: false, message: '会话无效' });
         }
-
-        // 使用 SQLiteManager 的方法设置 teaching 状态
-        await sqliteManager.setTeachingStatus(teaching);
-        
-        res.json({ success: true, message: '授课状态已更新' });
+        await checklistEdits.init();
+        const checklist = await saveChecklistItems(checklistEdits, Number(req.params.id), original, items);
+        res.json({ success: true, checklist });
     } catch (err) {
-        console.error('Error setting teaching status:', err.message);
-        res.status(500).json({ success: false, message: '设置授课状态失败' });
+        const status = err.status || 500;
+        res.status(status).json({ success: false, message: err.status ? err.message : '更新检查表失败' });
     }
 });
+
+
+// Older callers edit a name without sending orderIndex or checked. Omission
+// preserves existing data. A malformed status must never be interpreted as false.
+function validChecklistFields(name, orderIndex) {
+    return typeof name === 'string' && name.trim().length > 0 && (orderIndex == null ||
+        Number.isSafeInteger(orderIndex) ||
+        (typeof orderIndex === 'string' && /^-?\d+$/.test(orderIndex) && Number.isSafeInteger(Number(orderIndex))));
+}
+
+const validCheck = value => [0, 1, '0', '1', false, true].includes(value);
 
 // 新增：创建检查表 API
 router.post('/createChecklist', async (req, res) => {
@@ -1665,7 +1655,7 @@ router.post('/createChecklist', async (req, res) => {
         return res.status(401).json({ success: false, message: '未授权' });
     }
 
-    if (!name) {
+    if (!validChecklistFields(name, orderIndex)) {
         return res.status(400).json({ success: false, message: '缺少检查表名称' });
     }
 
@@ -1753,7 +1743,7 @@ router.put('/updateChecklist/:id', async (req, res) => {
         return res.status(400).json({ success: false, message: '缺少检查表 ID' });
     }
 
-    if (!name) {
+    if (!validChecklistFields(name, orderIndex)) {
         return res.status(400).json({ success: false, message: '缺少检查表名称' });
     }
 
@@ -1764,7 +1754,7 @@ router.put('/updateChecklist/:id', async (req, res) => {
             return res.status(401).json({ success: false, message: '会话无效' });
         }
 
-        const updated = await sqliteManager.updateChecklist(checklistId, name, orderIndex || 0);
+        const updated = await sqliteManager.updateChecklist(checklistId, name, orderIndex);
         if (updated) {
             res.json({ success: true, message: '检查表更新成功' });
         } else {
@@ -1817,7 +1807,7 @@ router.post('/createChecklistItem', async (req, res) => {
         return res.status(401).json({ success: false, message: '未授权' });
     }
 
-    if (!checklistId || !name) {
+    if (!checklistId || !validChecklistFields(name, orderIndex)) {
         return res.status(400).json({ success: false, message: '缺少必要字段' });
     }
 
@@ -1829,6 +1819,7 @@ router.post('/createChecklistItem', async (req, res) => {
         }
 
         const itemId = await sqliteManager.createChecklistItem(checklistId, name, orderIndex || 0);
+        if (!itemId) return res.status(404).json({ success: false, message: '检查表未找到' });
         res.json({ success: true, message: '检查项创建成功', id: itemId });
     } catch (err) {
         console.error('Error creating checklist item:', err.message);
@@ -1846,7 +1837,7 @@ router.put('/updateChecklistItem/:id', async (req, res) => {
         return res.status(401).json({ success: false, message: '未授权' });
     }
 
-    if (!itemId || !name) {
+    if (!itemId || !validChecklistFields(name, orderIndex) || (checked != null && !validCheck(checked))) {
         return res.status(400).json({ success: false, message: '缺少必要字段' });
     }
 
@@ -1857,7 +1848,7 @@ router.put('/updateChecklistItem/:id', async (req, res) => {
             return res.status(401).json({ success: false, message: '会话无效' });
         }
 
-        const updated = await sqliteManager.updateChecklistItem(itemId, name, orderIndex || 0, checked);
+        const updated = await sqliteManager.updateChecklistItem(itemId, name, orderIndex, checked);
         if (updated) {
             res.json({ success: true, message: '检查项更新成功' });
         } else {
@@ -1910,7 +1901,7 @@ router.post('/updateChecklistItemStatus', async (req, res) => {
         return res.status(401).json({ success: false, message: '未授权' });
     }
 
-    if (!id) {
+    if (!id || !validCheck(checked)) {
         return res.status(400).json({ success: false, message: '缺少检查项 ID' });
     }
 
@@ -1921,7 +1912,7 @@ router.post('/updateChecklistItemStatus', async (req, res) => {
             return res.status(401).json({ success: false, message: '会话无效' });
         }
 
-        const updated = await sqliteManager.updateChecklistItemStatus(id, checked);
+        const updated = await sqliteManager.updateChecklistItemStatus(id, Number(checked));
         if (updated) {
             res.json({ success: true, message: '检查项状态更新成功' });
         } else {
