@@ -4,7 +4,8 @@
   "description": "A simple agenda management application",
   "main": "app.js",
   "scripts": {
-    "start": "node app.js"
+    "start": "node app.js",
+    "test:courses": "node tests/courseSchedule.js && node tests/courseCalendar.js"
   },
   "dependencies": {
     "axios": "^1.12.2",

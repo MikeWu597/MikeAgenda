@@ -33,14 +33,6 @@ try {
 // 获取配置
 const { port, username, password } = config;
 
-// 初始化 SQLite 数据库
-sqliteManager.init().then(() => {
-    console.log('SQLite database initialized successfully.');
-}).catch((error) => {
-    console.error('Failed to initialize SQLite database:', error);
-    process.exit(1);
-});
-
 // 安装并使用 cookie-parser 中间件
 const cookieParser = require('cookie-parser');
 app.use(cookieParser());
@@ -100,9 +92,14 @@ SQLiteManager.prototype.createSession = function(session, ipAddress, userAgent) 
     });
 };
 
-// 启动服务器
-app.listen(port, () => {
-    console.log(`Server running on http://localhost:${port}`);
+// 先完成数据库迁移，避免首个请求读到旧版课表。
+sqliteManager.init().then(() => {
+    app.listen(port, () => {
+        console.log(`Server running on http://localhost:${port}`);
+    });
+}).catch((error) => {
+    console.error('Failed to initialize SQLite database:', error);
+    process.exit(1);
 });
 
 // 程序退出时关闭数据库连接

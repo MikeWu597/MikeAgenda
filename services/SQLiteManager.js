@@ -1,5 +1,6 @@
 const sqlite3 = require('sqlite3').verbose();
 const path = require('path');
+const { CourseStore } = require('./CourseStore');
 
 class SQLiteManager {
 
@@ -16,29 +17,27 @@ class SQLiteManager {
         return localTimeString;
     }
     
-    constructor() {
+    constructor(dbPath = path.join(__dirname, '..', 'database.db')) {
+        this.dbPath = dbPath;
         this.db = null;
+        this.ready = null;
     }
 
-    async init() {
-        try {
-            // 确保根目录下存在 database.db 文件
-            const dbPath = path.join(__dirname, '..', 'database.db');
-            this.db = new sqlite3.Database(dbPath, (err) => {
-                if (err) {
-                    console.error('Error opening database:', err.message);
-                }
-            });
+    init() {
+        // Many handlers call init concurrently. Migrate once before exposing this connection.
+        if (!this.ready) this.ready = this.open();
+        return this.ready;
+    }
 
-            // 初始化表结构
-            await this.createTables();
-            
-            // 初始化配置
-            await this.initializeConfig();
-        } catch (error) {
-            console.error('Error initializing SQLite database:', error);
-            process.exit(1);
-        }
+    async open() {
+        this.db = await new Promise((resolve, reject) => {
+            const db = new sqlite3.Database(this.dbPath, err => err ? reject(err) : resolve(db));
+        });
+        this.db.configure('busyTimeout', 5000);
+        await this.createTables();
+        this.courses = new CourseStore(this.db);
+        await this.courses.migrate();
+        await this.initializeConfig();
     }
 
     async createTables() {
@@ -577,115 +576,6 @@ class SQLiteManager {
                     reject(err);
                 } else {
                     resolve({ success: true, message: '循环的下次执行日期已推迟一天' });
-                }
-            });
-        });
-    }
-
-    // 新增：添加课程
-    async addCourse(course) {
-        return new Promise((resolve, reject) => {
-            if (!this.db) {
-                reject(new Error('Database not initialized'));
-            }
-
-            const query = `
-                INSERT INTO courses (course_code, course_color, course_name, venue, start_time, end_time, instructor_name, is_active, day)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            `;
-
-            this.db.run(query, [
-                course.course_code,
-                course.course_color,
-                course.course_name,
-                course.venue,
-                course.start_time,
-                course.end_time,
-                course.instructor_name,
-                course.is_active,
-                course.day
-            ], function(err) {
-                if (err) {
-                    reject(err);
-                } else {
-                    resolve(this.lastID);
-                }
-            });
-        });
-    }
-
-    // 新增：删除课程
-    async deleteCourse(courseId) {
-        return new Promise((resolve, reject) => {
-            if (!this.db) {
-                reject(new Error('Database not initialized'));
-            }
-
-            const query = `
-                DELETE FROM courses
-                WHERE id = ?
-            `;
-
-            this.db.run(query, [courseId], function(err) {
-                if (err) {
-                    reject(err);
-                } else {
-                    resolve(this.changes > 0);
-                }
-            });
-        });
-    }
-
-    // 新增：更新课程
-    async updateCourse(courseId, updatedCourse) {
-        return new Promise((resolve, reject) => {
-            if (!this.db) {
-                reject(new Error('Database not initialized'));
-            }
-
-            const query = `
-                UPDATE courses
-                SET course_code = ?, course_color = ?, course_name = ?, venue = ?, start_time = ?, end_time = ?, instructor_name = ?, is_active = ?, day = ?
-                WHERE id = ?
-            `;
-
-            this.db.run(query, [
-                updatedCourse.course_code,
-                updatedCourse.course_color,
-                updatedCourse.course_name,
-                updatedCourse.venue,
-                updatedCourse.start_time,
-                updatedCourse.end_time,
-                updatedCourse.instructor_name,
-                updatedCourse.is_active,
-                updatedCourse.day,
-                courseId
-            ], function(err) {
-                if (err) {
-                    reject(err);
-                } else {
-                    resolve(this.changes > 0);
-                }
-            });
-        });
-    }
-
-    // 新增：查询课程
-    async getCourses() {
-        return new Promise((resolve, reject) => {
-            if (!this.db) {
-                reject(new Error('Database not initialized'));
-            }
-
-            const query = `
-                SELECT * FROM courses
-            `;
-
-            this.db.all(query, [], (err, rows) => {
-                if (err) {
-                    reject(err);
-                } else {
-                    resolve(rows);
                 }
             });
         });
