@@ -23,6 +23,8 @@ async function checkExistingSemester() {
         const { semester, courses } = await store.snapshot();
         assert.equal(semester.revision, 7);
         assert.deepEqual(semester.reading_weeks, []);
+        assert.equal(semester.reading_weeks_counted, true);
+        assert.equal(semester.numbered_week_count, 1);
         assert.deepEqual(courses[0].teaching_weeks, [1]);
         const updated = await store.transaction(true, () => store.setSemester({ ...semester, reading_weeks: [1] }));
         await store.migrate();
@@ -76,6 +78,7 @@ async function check() {
         assert.equal((await client.get('/getSemester')).status, 401);
         await term({ session: 'invalid' }, 401);
         assert.equal((await get('/getSemester')).semester, null);
+        assert.equal((await get('/getCourses')).supports_reading_week_numbering, true);
         const old = (await get('/getCourses')).courses[0];
         assert.equal(old.course_revision, 1);
         assert.equal((await get('/getCourses')).teaching_enabled, true);
@@ -93,9 +96,15 @@ async function check() {
         for (const reading_weeks of [null, [0], [20], ['3'], [2.4], '1,3']) {
             await term({ ...autumn, reading_weeks }, 400);
         }
+        for (const reading_weeks_counted of [null, 0, 1, 'false', [], {}]) {
+            await term({ ...autumn, reading_weeks_counted }, 400);
+        }
         const initial = await term({ ...autumn, reading_weeks: [12, 3, 3] });
+        assert.equal(initial.supports_reading_week_numbering, true);
         assert.deepEqual(initial.semester.reading_weeks, [3, 12]);
         assert.equal(initial.semester.week_count, 19);
+        assert.equal(initial.semester.reading_weeks_counted, true);
+        assert.equal(initial.semester.numbered_week_count, 19);
         assert.equal(initial.courses[0].semester_id, 1);
         assert.equal(initial.courses[0].teaching_weeks, null);
         assert.deepEqual((await get('/getSemester')).semester, initial.semester);
@@ -167,8 +176,13 @@ async function check() {
         assert.deepEqual(full.courses, shortened.courses);
         assert.deepEqual(full.semester.reading_weeks, [3]);
         const overlap = await save({ ...lab, semester_revision: 3, teaching_weeks: [3, 5] });
+        const renumber = { ...autumn, reading_weeks_counted: false, semester_revision: 3 };
+        const conflictAfterShift = await term(renumber, 409);
+        assert.equal(conflictAfterShift.code, 'COURSE_CONFLICT');
+        assert.equal((await get('/getSemester')).semester.reading_weeks_counted, true);
         const resume = { ...autumn, reading_weeks: [], semester_revision: 3 };
         const notice = await term(resume, 409);
+        assert.notEqual(conflictAfterShift.confirmation_id, notice.confirmation_id);
         assert.equal(notice.code, 'COURSE_CONFLICT');
         assert(notice.message.includes('实验') && notice.message.includes('数据结构'));
         const approved = await term({ ...resume, allow_conflict: true, confirmation_id: notice.confirmation_id });
@@ -181,10 +195,45 @@ async function check() {
         assert.deepEqual(paused.courses, restored.courses);
         await save({ ...lab, semester_revision: 5, teaching_weeks: null,
             start_time: '09:00', end_time: '10:00' }, 400);
+        const unnumbered = await term({ ...autumn, reading_weeks: [19, 3, 2, 3],
+            reading_weeks_counted: false, semester_revision: 5 });
+        assert.equal(unnumbered.semester.week_count, 19);
+        assert.equal(unnumbered.semester.numbered_week_count, 16);
+        assert.deepEqual(unnumbered.semester.reading_weeks, [2, 3, 19]);
+        assert.deepEqual(unnumbered.courses, paused.courses);
+        assert.equal(unnumbered.semester.reading_weeks_counted, false);
+        // A client omitting the new field must not turn counting back on.
+        const preserved = await term({ ...autumn, semester_revision: 6 });
+        assert.equal(preserved.semester.reading_weeks_counted, false);
+        assert.deepEqual(preserved.semester.reading_weeks, [2, 3, 19]);
+        const shifted = { ...lab, course_name: '顺延', day: 6, semester_revision: 7 };
+        await save({ ...shifted, teaching_weeks: [17] }, 400);
+        const arranged = await save({ ...shifted, teaching_weeks: [2, 3, 16] });
+        const blocked = await save({ ...shifted, teaching_weeks: [2] }, 409);
+        assert.equal(blocked.code, 'COURSE_CONFLICT');
+        const extraBreak = { ...autumn, reading_weeks: [1, 2, 3, 19], semester_revision: 7 };
+        const preview = await term(extraBreak, 409);
+        assert.equal(preview.code, 'TRIM_WEEKS');
+        assert(preview.message.includes('顺延') && preview.message.includes('16'));
+        assert.deepEqual((await get('/getCourses')).courses, arranged.courses);
+        const trimmed = await term({ ...extraBreak, confirm_trim: true, confirmation_id: preview.confirmation_id });
+        assert.equal(trimmed.semester.numbered_week_count, 15);
+        assert.deepEqual(trimmed.courses.find(c => c.id === arranged.id).teaching_weeks, [2, 3]);
+        const noNumbers = { ...autumn, reading_weeks: allWeeks, semester_revision: 8 };
+        const trimAll = await term(noNumbers, 409);
+        assert.equal(trimAll.code, 'TRIM_WEEKS');
+        const zero = await term({ ...noNumbers, confirm_trim: true, confirmation_id: trimAll.confirmation_id });
+        assert.equal(zero.semester.numbered_week_count, 0);
+        assert.equal(zero.courses.find(c => c.id === arranged.id).is_active, 0);
+        await save({ ...shifted, semester_revision: 9, teaching_weeks: [1] }, 400);
+        await save({ ...shifted, semester_revision: 9, teaching_weeks: null }, 400);
         const restarted = new SQLiteManager(filename);
         await restarted.init();
-        assert.deepEqual(await restarted.courses.snapshot(), { semester: paused.semester, courses: paused.courses });
+        assert.deepEqual(await restarted.courses.snapshot(), { semester: zero.semester, courses: zero.courses });
         await promisify(restarted.db.close.bind(restarted.db))();
+        const back = await term({ ...autumn, reading_weeks_counted: true, semester_revision: 9 });
+        assert.equal(back.semester.numbered_week_count, 19);
+        assert.deepEqual(back.semester.reading_weeks, allWeeks);
         console.log('Course API checks passed: migration, auth, validation, cross-year weeks, reading weeks, conflicts, trim, concurrent saves and restart.');
     } finally {
         if (server) await promisify(server.close.bind(server))();

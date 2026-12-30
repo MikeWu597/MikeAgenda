@@ -42,11 +42,49 @@ assert.deepEqual(ids('2027-01-03'), []);
 assert.deepEqual(ids('2027-01-04'), [2, 1]);
 assert.deepEqual(ids('2027-01-11'), []);
 assert.deepEqual(ids('2027-01-18'), []);
+assert.equal(cal.numberedWeekCount(schedule.semester), 4);
+assert.equal(cal.weekNumber(schedule.semester, 2), 2);
+assert.equal(cal.isTeachingWeek(schedule.semester, 2), false);
+schedule.semester.reading_weeks_counted = false;
+assert.equal(cal.numberedWeekCount(schedule.semester), 2);
+assert.equal(cal.weekNumber(schedule.semester, 2), null);
+assert.equal(cal.weekNumber(schedule.semester, 3), 2);
+assert.equal(cal.isTeachingWeek(schedule.semester, 2), true);
+assert.equal(cal.isTeachingWeek(schedule.semester, 3), false);
+assert.deepEqual(ids('2026-12-28'), []);
+assert.deepEqual(ids('2027-01-03'), []);
+assert.deepEqual(ids('2027-01-04'), [1, 4]);
+assert.deepEqual(ids('2027-01-10'), [3]);
+assert.deepEqual(ids('2027-01-11'), []);
+assert.deepEqual(ids('2027-01-18'), []);
+schedule.semester.reading_weeks_counted = true;
 schedule.semester.reading_weeks = [];
 assert.deepEqual(ids('2027-01-03'), [3]);
 assert.deepEqual(ids('2027-01-11'), [1, 4]);
 assert.deepEqual(cal.inWeek({ courses: [course] }, null), [course]);
 assert.deepEqual(cal.inWeek({ semester: null, courses: [course] }, null), [course]);
+
+// Every combination of leading, trailing, adjacent and all-semester breaks.
+for (const counted of [true, false]) {
+    for (let mask = 0; mask < 16; mask++) {
+        const slots = [1, 2, 3, 4];
+        const breaks = slots.filter(n => mask & (1 << (n - 1)));
+        const term = { ...dates, reading_weeks: breaks, reading_weeks_counted: counted };
+        const courses = slots.map(id => ({ ...course, id, teaching_weeks: [id] }));
+        const teaching = [];
+        let number = 0;
+        for (const position of slots) {
+            const paused = breaks.includes(position);
+            if (counted || !paused) number++;
+            assert.equal(cal.weekNumber(term, position), paused && !counted ? null : number);
+            if (!paused) teaching.push(number);
+            assert.deepEqual(cal.inWeek({ semester: term, courses }, position).map(c => c.id), paused ? [] : [number]);
+            assert.equal(cal.weekOn(term, cal.dateOf(term, position)), position);
+        }
+        assert.equal(cal.numberedWeekCount(term), number);
+        assert.deepEqual(slots.filter(n => cal.isTeachingWeek(term, n)), teaching);
+    }
+}
 
 const year = cal.semester('2026-01-01', '2026-12-31');
 for (let week = 1; week <= year.week_count; week++) {

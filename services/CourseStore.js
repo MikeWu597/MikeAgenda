@@ -1,6 +1,7 @@
 const { createHash } = require('crypto');
 const agendaColor = require('./agendaColor');
 const SQLiteStore = require('./SQLiteStore');
+const { numberedWeekCount, isTeachingWeek } = require('../public/js/course_schedule');
 
 class ScheduleError extends Error {
     constructor(message, status = 400, code = 'INVALID_SCHEDULE') {
@@ -27,6 +28,11 @@ function weekCount(semester) {
     return (calendarDay(semester.end_date) - calendarDay(semester.start_date) + 1) / 7;
 }
 
+function withWeekCounts(semester) {
+    const term = { ...semester, week_count: weekCount(semester) };
+    return { ...term, numbered_week_count: numberedWeekCount(term) };
+}
+
 function normalizedSemester(input) {
     const name = typeof input.name === 'string' ? input.name.trim() : '';
     if (!name) throw new ScheduleError('请填写学期名称');
@@ -47,7 +53,8 @@ function validateRevision(input, semester) {
 function normalizeWeeks(weeks, semester, active) {
     if (weeks == null) return null;
     if (!semester) throw new ScheduleError('请先设置学期');
-    const count = weekCount(semester);
+    const count = semester.numbered_week_count;
+    if (!count && Array.isArray(weeks) && weeks.length) throw new ScheduleError('本学期没有可用的授课周次');
     if (!Array.isArray(weeks) || weeks.some(n => !Number.isInteger(n) || n < 1 || n > count)) {
         throw new ScheduleError(`授课周次必须是第 1 至 ${count} 周的整数`);
     }
@@ -61,7 +68,7 @@ function overlaps(a, b, semester) {
     if (!semester) return true;
     const constrained = a.teaching_weeks ?? b.teaching_weeks;
     if (!constrained) return semester.reading_weeks.length < semester.week_count;
-    return constrained.some(week => week <= semester.week_count && !semester.reading_weeks.includes(week) &&
+    return constrained.some(week => isTeachingWeek(semester, week) &&
         (!b.teaching_weeks || b.teaching_weeks.includes(week)));
 }
 
@@ -90,12 +97,15 @@ function conflictMessage(courses) {
 
 function restoredConflicts(courses, semester, next) {
     if (!semester) return [];
-    const added = semester.reading_weeks.filter(w => w <= next.week_count && !next.reading_weeks.includes(w));
-    if (next.week_count > semester.week_count) {
+    // Compare available course numbers. Changing only the numbering mode can
+    // restore a week even when every break stays on exactly the same dates.
+    const added = semester.reading_weeks_counted
+        ? semester.reading_weeks.filter(w => isTeachingWeek(next, w)) : [];
+    if (next.numbered_week_count > semester.numbered_week_count) {
         // Only every-week courses can reach newly added weeks.
-        const first = semester.week_count + 1;
-        const reading = new Set(next.reading_weeks);
-        for (let w = first; w <= next.week_count; w++) {
+        const first = semester.numbered_week_count + 1;
+        const reading = new Set(next.reading_weeks_counted ? next.reading_weeks : []);
+        for (let w = first; w <= next.numbered_week_count; w++) {
             if (!reading.has(w)) { added.push(w); break; }
         }
     }
@@ -142,7 +152,7 @@ function normalizeCourse(input, existing, semester) {
     const teaching_weeks = normalizeWeeks(weeks, semester, is_active);
     const unchanged = existing?.is_active && JSON.stringify(existing.teaching_weeks) === JSON.stringify(teaching_weeks);
     if (semester && is_active && !unchanged && (teaching_weeks
-        ? teaching_weeks.every(n => semester.reading_weeks.includes(n))
+        ? teaching_weeks.every(n => !isTeachingWeek(semester, n))
         : semester.reading_weeks.length === semester.week_count)) {
         throw new ScheduleError('请至少选择一个授课周次');
     }
@@ -168,11 +178,15 @@ class CourseStore extends SQLiteStore {
             await this.run(`CREATE TABLE IF NOT EXISTS semesters (
                 id INTEGER PRIMARY KEY, name TEXT NOT NULL, start_date TEXT NOT NULL,
                 end_date TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
-                reading_weeks TEXT NOT NULL DEFAULT '[]'
+                reading_weeks TEXT NOT NULL DEFAULT '[]',
+                reading_weeks_counted INTEGER NOT NULL DEFAULT 1
             )`);
             const semesterColumns = await this.all('PRAGMA table_info(semesters)');
             if (!semesterColumns.some(c => c.name === 'reading_weeks')) {
                 await this.run("ALTER TABLE semesters ADD COLUMN reading_weeks TEXT NOT NULL DEFAULT '[]'");
+            }
+            if (!semesterColumns.some(c => c.name === 'reading_weeks_counted')) {
+                await this.run('ALTER TABLE semesters ADD COLUMN reading_weeks_counted INTEGER NOT NULL DEFAULT 1');
             }
             const columns = await this.all('PRAGMA table_info(courses)');
             if (!columns.some(c => c.name === 'course_revision')) {
@@ -189,9 +203,10 @@ class CourseStore extends SQLiteStore {
 
     async semester() {
         const semester = await this.get('SELECT * FROM semesters WHERE id = 1');
-        return semester ? {
-            ...semester, week_count: weekCount(semester), reading_weeks: JSON.parse(semester.reading_weeks)
-        } : null;
+        return semester ? withWeekCounts({
+            ...semester, reading_weeks: JSON.parse(semester.reading_weeks),
+            reading_weeks_counted: Boolean(semester.reading_weeks_counted)
+        }) : null;
     }
 
     async snapshot() {
@@ -205,16 +220,20 @@ class CourseStore extends SQLiteStore {
         const next = normalizedSemester(input);
         const { semester, courses } = await this.snapshot();
         validateRevision(input, semester);
-        const limit = weekCount(next);
+        const calendarLimit = weekCount(next);
         const oldReading = semester?.reading_weeks ?? [];
-        const removedReading = oldReading.filter(n => n > limit);
-        const reading = input.reading_weeks === undefined ? oldReading.filter(n => n <= limit) : input.reading_weeks;
-        if (!Array.isArray(reading) || reading.some(n => !Number.isInteger(n) || n < 1 || n > limit)) {
-            throw new ScheduleError(`Reading Week 必须在第 1 至 ${limit} 周之间`);
+        const removedReading = oldReading.filter(n => n > calendarLimit);
+        const reading = input.reading_weeks === undefined ? oldReading.filter(n => n <= calendarLimit) : input.reading_weeks;
+        if (!Array.isArray(reading) || reading.some(n => !Number.isInteger(n) || n < 1 || n > calendarLimit)) {
+            throw new ScheduleError(`Reading Week 必须在第 1 至 ${calendarLimit} 周之间`);
         }
         const readingWeeks = [...new Set(reading)].sort((a, b) => a - b);
+        const counted = input.reading_weeks_counted === undefined
+            ? semester?.reading_weeks_counted ?? true : input.reading_weeks_counted;
+        if (typeof counted !== 'boolean') throw new ScheduleError('Reading Week 是否占用周号必须为布尔值');
+        const nextTerm = withWeekCounts({ ...next, reading_weeks: readingWeeks, reading_weeks_counted: counted });
+        const limit = nextTerm.numbered_week_count;
         const affected = courses.filter(c => c.teaching_weeks?.some(n => n > limit));
-        const nextTerm = { ...next, week_count: limit, reading_weeks: readingWeeks };
         const conflicts = restoredConflicts(courses, semester, nextTerm);
         const messages = [];
         const trim = removedReading.length || affected.length;
@@ -224,18 +243,20 @@ class CourseStore extends SQLiteStore {
                 const disabled = removed.length === c.teaching_weeks.length ? '（将停用）' : '';
                 return `${c.course_name}：第 ${removed.join('、')} 周${disabled}`;
             });
-            if (removedReading.length) details.unshift(`Reading Week：第 ${removedReading.join('、')} 周`);
-            messages.push(`缩短学期将移除以下周次：\n${details.join('\n')}`);
+            if (removedReading.length) details.unshift(`Reading Week：学期内第 ${removedReading.join('、')} 个自然周`);
+            messages.push(`调整后共 ${limit} 个周号，将移除以下周次：\n${details.join('\n')}`);
         }
         if (conflicts.length) messages.push(conflictMessage(conflicts));
         if (messages.length) {
             confirm(input, trim ? 'TRIM_WEEKS' : 'COURSE_CONFLICT', messages.join('\n'),
                 [semester?.revision, nextTerm, affected, conflicts]);
         }
-        await this.run(`INSERT INTO semesters (id, name, start_date, end_date, reading_weeks) VALUES (1, ?, ?, ?, ?)
+        await this.run(`INSERT INTO semesters (id, name, start_date, end_date, reading_weeks, reading_weeks_counted)
+            VALUES (1, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET name = excluded.name, start_date = excluded.start_date,
-            end_date = excluded.end_date, reading_weeks = excluded.reading_weeks, revision = semesters.revision + 1`,
-            [next.name, next.start_date, next.end_date, JSON.stringify(readingWeeks)]);
+            end_date = excluded.end_date, reading_weeks = excluded.reading_weeks,
+            reading_weeks_counted = excluded.reading_weeks_counted, revision = semesters.revision + 1`,
+            [next.name, next.start_date, next.end_date, JSON.stringify(readingWeeks), Number(counted)]);
         await this.run('UPDATE courses SET semester_id = 1 WHERE semester_id IS NULL');
         for (const course of affected) {
             const kept = course.teaching_weeks.filter(n => n <= limit);

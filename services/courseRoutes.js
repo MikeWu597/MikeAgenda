@@ -23,7 +23,8 @@ module.exports = function courseRoutes(manager) {
                     if (snapshot.courses) snapshot.teaching_enabled = (await manager.getTeachingStatus()) === '1';
                     return snapshot;
                 });
-                res.json({ success: true, ...result });
+                // Also advertise support before the first semester exists.
+                res.json({ success: true, supports_reading_week_numbering: true, ...result });
             } catch (err) {
                 if (err instanceof ScheduleError) {
                     return res.status(err.status).json({ success: false, code: err.code, message: err.message, confirmation_id: err.confirmation_id });
